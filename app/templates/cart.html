@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+
+{% block title %}
+	Cart - Techsassist
+{% endblock %}
+<script src="https://js.stripe.com/v3/"></script>
+{% block content %}
+	{% with msgs =  get_flashed_messages(with_categories=True) %}
+	{% for c, msg in msgs %}
+		<div class="alert {% if c == 'error' %}alert-danger{% else %}alert-success{% endif %} text-center" role="alert" style="font-family: 'Cinzel', serif;">
+			{{ msg | safe}}
+		</div>
+	{% endfor %}
+	{% endwith %}
+
+	{% if not items %}
+		<div class="alert alert-danger text-center" role="alert" style="font-family: 'Cinzel', serif;">
+			Cart is empty!<br>
+			<a href="{{ url_for('home') }}" style="color:#b993d6;">Discover new items</a>
+		</div>
+	{% else %}
+		<a href="{{ url_for('home') }}" class="right-item" style="color:#b993d6;">Add more items</a><br><br>
+	{% endif %}
+
+	<div class="items">
+	{% for i in range(items|length) %}
+    <div class="item card" style="background: #23202b; border: 1.5px solid #2d2233;">
+		<div class="item-wrapper card-body">
+			<div class="img-wrapper">
+				<img src="{{ items[i].image }}" class="pic">
+			</div>
+			<h5 class="card-title" style="color:#b993d6; font-family: 'Cinzel', serif;">{{ items[i].name }}</h5>
+			<span class="right-item">${{ items[i].price }}</span><br>
+			Quantity: 
+			<span class="right-item">{{ quantity[i] }}</span><br>
+			Total:
+			<span class="right-item">${{ quantity[i]*items[i].price }}</span>
+			<br><br>
+			<a href="{{ url_for('remove', id=items[i].id, quantity=quantity[i]) }}">
+				<button class="remove-from-cart"> Remove from Cart </button>
+			</a>
+		</div>
+	</div>
+        {% endfor %}
+	</div>
+	{% if price %}
+	<div class="check">
+		<form method="POST" action="{{ url_for('create_checkout_session') }}">
+			<input type="hidden" value="{{ price_ids }}" name="price_ids">
+			Grand Total: ${{ price }} <br><br>
+			<button class="bg-success btn-block btn-primary checkout"> Checkout </button>
+		</form>
+	</div>
+	{% endif %}
+{% endblock %}

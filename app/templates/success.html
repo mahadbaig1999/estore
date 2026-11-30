@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+
+{% block title %}
+	Payment Success - Techsassist
+{% endblock %}
+
+{% block content %}
+    <div class="alert alert-success text-center" role="alert" style="font-family: 'Cinzel', serif;">
+        Payment successful!!<br>
+        Order placed successfully.<br>
+        <a href="{{ url_for('orders') }}" style="color:#b993d6;">View order</a>
+    </div>
+{% endblock %}

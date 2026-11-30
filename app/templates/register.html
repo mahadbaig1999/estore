@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+
+{% block title %}
+	Register - Techsassist
+{% endblock %}
+
+{% block content %}
+	<h3 class="text-center" style="color:#b993d6; font-family: 'Cinzel', serif;"> Register to Techsassist </h3>
+	<hr style="border-color:#2d2233;">
+	{% with msgs =  get_flashed_messages(with_categories=True) %}
+		{% for c, msg in msgs %}
+			<div class="alert {% if c == 'error' %}alert-danger{% else %}alert-success{% endif %} text-center" role="alert" style="font-family: 'Cinzel', serif;">
+				{{ msg | safe }}
+			</div>
+		{% endfor %}
+	{% endwith %}
+	<div class="forms" style="background:#23202b; border-radius:10px; box-shadow:0 2px 8px #b993d6aa; padding:2rem;">
+		{{ wtf.quick_form(form) }}
+	</div>
+{% endblock %}

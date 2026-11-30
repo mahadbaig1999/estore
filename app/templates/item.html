@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% block title %}
+	{{ item.name }} - Techsassist
+{% endblock %}
+
+{% block content %}
+	{% with msgs =  get_flashed_messages(with_categories=True) %}
+	{% for c, msg in msgs %}
+		<div class="alert {% if c == 'error' %}alert-danger{% else %}alert-success{% endif %} text-center" role="alert" style="font-family: 'Cinzel', serif;">
+			{{ msg | safe}}
+		</div>
+	{% endfor %}
+	{% endwith %}
+
+			<div class="item-display card" style="background: #23202b; border: 1.5px solid #2d2233;">
+				<div class="img-wrapper">
+					<img src="{{ item.image }}" class="pic">
+				</div>
+				<h2 style="color:#b993d6; font-family: 'Cinzel', serif;">{{ item.name }}</h2>
+				<span class="right-item">${{ item.price }}</span><br>
+                <i class="fa fa-star checked"></i>
+                <i class="fa fa-star checked"></i>
+                <i class="fa fa-star checked"></i>
+                <i class="fa fa-star checked"></i>
+                <i class="fa fa-star checked"></i>
+                <span class="text-muted" >({{ range(1, 51) | random }})</span>
+                <div class="details" style="font-family: 'Cinzel', serif;">{{ item.details | safe }}</div>
+
+                <form action="{{ url_for('add_to_cart', id=item.id) }}" method="POST">
+                    Quantity: 
+                    <input type="number" value="1" name="quantity" min="1" max="50" onkeyup="if(this.value > 50) this.value=50;" required style="background:#18141a; color:#b993d6; border:1px solid #2d2233; border-radius:4px;">
+                    <br><br>
+					<input type="submit" class="add-to-cart" value="Add to Cart" name="add">
+                </form>
+			</div>
+
+{% endblock %}

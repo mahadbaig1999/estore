@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+
+{% block title %}
+	Payment Failure - Techsassist
+{% endblock %}
+
+{% block content %}
+    <div class="alert alert-danger text-center" role="alert" style="font-family: 'Cinzel', serif;">
+        Payment couldn't be completed. Please try again.<br>
+        <a href="{{ url_for('cart') }}" style="color:#b993d6;">Go back!</a>
+    </div>
+{% endblock %}
