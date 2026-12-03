@@ -58,4 +58,4 @@ class Ordered_item(db.Model):
 	id = db.Column(db.Integer, primary_key=True)
 	oid = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=False)
 	itemid = db.Column(db.Integer, db.ForeignKey('items.id'), nullable=False)
-	quantity = db.Column(db.Integer, db.ForeignKey('cart.quantity'), nullable=False)
+	quantity = db.Column(db.Integer, nullable=False)
