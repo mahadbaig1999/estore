@@ -126,3 +126,330 @@ jobs:
         with:
           name: combined-sast-report
           path: combined-sast.sarif
+  
+  #Report generator
+  ai-html-report:
+    name: AI SAST HTML Report Agent
+    needs: [merge-sarif]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      LLM_MODEL: gemini-4-hydrogen
+      LLM_ENDPOINT: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+    steps:
+      - name: Download combined SARIF artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: combined-sast-report
+          path: ./sast-report-in
+
+      - name: Generate AI-powered HTML report
+        shell: python3 {0}
+        run: |
+          import html
+          import json
+          import os
+          import urllib.request
+          from collections import Counter
+          from pathlib import Path
+
+          sarif_path = Path("./sast-report-in/combined-sast.sarif")
+          sarif_data = json.loads(sarif_path.read_text(encoding="utf-8")) if sarif_path.exists() else {"runs": []}
+
+          compact_findings = []
+          for run in sarif_data.get("runs", []):
+              driver = ((run.get("tool") or {}).get("driver") or {})
+              tool_name = driver.get("name", "SAST")
+              auto_id = ((run.get("automationDetails") or {}).get("id") or "")
+              scanner = f"{tool_name} ({auto_id})" if auto_id else tool_name
+              rules = {r["id"]: r for r in (driver.get("rules") or []) if isinstance(r, dict) and r.get("id")}
+
+              for res in run.get("results") or []:
+                  rule_id = res.get("ruleId") or "unknown"
+                  rule = rules.get(rule_id, {})
+                  loc = (((res.get("locations") or [{}])[0].get("physicalLocation")) or {})
+                  file_uri = ((loc.get("artifactLocation") or {}).get("uri") or "unknown")
+                  line = ((loc.get("region") or {}).get("startLine") or 1)
+                  msg = ((res.get("message") or {}).get("text") or ((rule.get("shortDescription") or {}).get("text")) or rule_id)
+                  props = {**(rule.get("properties") or {}), **(res.get("properties") or {})}
+
+                  flow = []
+                  for cf in (res.get("codeFlows") or [])[:1]:
+                      for tf in (cf.get("threadFlows") or [])[:1]:
+                          for step in (tf.get("locations") or [])[:6]:
+                              pl = ((step.get("location") or {}).get("physicalLocation") or {})
+                              u = ((pl.get("artifactLocation") or {}).get("uri") or "")
+                              ln = ((pl.get("region") or {}).get("startLine") or "")
+                              if u:
+                                  flow.append(f"{u}:{ln}" if ln else u)
+
+                  compact_findings.append({
+                      "scanner": scanner,
+                      "rule_id": rule_id,
+                      "file": file_uri,
+                      "line": line,
+                      "level": res.get("level") or props.get("problem.severity") or "warning",
+                      "security_severity": props.get("security-severity"),
+                      "message": msg[:400],
+                      "flow": flow,
+                  })
+
+          api_key = os.environ.get("LLM_API_KEY", "").strip()
+          model = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
+          endpoint = os.environ.get("LLM_ENDPOINT", "https://api.openai.com/v1/chat/completions").strip()
+
+          ai_enriched = {}
+          executive_summary = "Static analysis results merged from Semgrep and GitHub CodeQL."
+          architecture_mermaid = """flowchart LR
+            Code[Source Code] --> Semgrep[Semgrep Scanner]
+            Code --> CodeQL[CodeQL Scanner]
+            Semgrep --> SARIF[combined-sast.sarif]
+            CodeQL --> SARIF
+            SARIF --> Agent[AI Security Report Agent]
+            Agent --> HTML[sast-report.html]"""
+
+          if api_key and compact_findings:
+              batch = compact_findings[:40]
+              prompt = (
+                  "You are an application security engineer creating a clear, high-visibility SAST report.\n"
+                  "Return ONLY valid JSON with this schema:\n"
+                  "{\n"
+                  '  "executive_summary": "2-3 clear sentences on overall risk and top priorities",\n'
+                  '  "architecture_mermaid": "valid Mermaid flowchart TD or LR string showing risk/remediation flow",\n'
+                  '  "items": [\n'
+                  "    {\n"
+                  '      "index": 0,\n'
+                  '      "title": "short clear title",\n'
+                  '      "severity": "CRITICAL|HIGH|MEDIUM|LOW",\n'
+                  '      "what_it_is": "plain-language explanation of the vulnerability and attacker impact",\n'
+                  '      "how_to_fix": "concrete remediation steps and safe pattern example",\n'
+                  '      "diagram_mermaid": "optional short Mermaid flowchart LR string or null"\n'
+                  "    }\n"
+                  "  ]\n"
+                  "}\n\n"
+                  f"Findings JSON:\n{json.dumps(batch)}"
+              )
+
+              req = urllib.request.Request(
+                  endpoint,
+                  data=json.dumps({
+                      "model": model,
+                      "temperature": 0.2,
+                      "response_format": {"type": "json_object"},
+                      "messages": [
+                          {"role": "system", "content": "Output strictly valid JSON matching the requested schema."},
+                          {"role": "user", "content": prompt},
+                      ],
+                  }).encode("utf-8"),
+                  headers={
+                      "Authorization": f"Bearer {api_key}",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      body = json.loads(resp.read().decode("utf-8"))
+                      content = body["choices"][0]["message"]["content"]
+                      parsed = json.loads(content)
+                      if parsed.get("executive_summary"):
+                          executive_summary = parsed["executive_summary"]
+                      if parsed.get("architecture_mermaid"):
+                          architecture_mermaid = parsed["architecture_mermaid"]
+                      for item in parsed.get("items") or []:
+                          if isinstance(item, dict) and isinstance(item.get("index"), int):
+                              ai_enriched[item["index"]] = item
+              except Exception as exc:
+                  executive_summary = f"AI enrichment fallback ({html.escape(str(exc))}). Showing deterministic SARIF analysis."
+
+          cards = []
+          sev_counter = Counter()
+          scanner_counter = Counter()
+
+          for idx, f in enumerate(compact_findings):
+              ai_item = ai_enriched.get(idx, {})
+              sev = (ai_item.get("severity") or ("HIGH" if f["level"] == "error" else "MEDIUM")).upper()
+              if sev not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+                  sev = "MEDIUM"
+              sev_counter[sev] += 1
+              scanner_counter[f["scanner"]] += 1
+
+              title = ai_item.get("title") or f["rule_id"]
+              what_it_is = ai_item.get("what_it_is") or f["message"]
+              how_to_fix = ai_item.get("how_to_fix") or "Validate untrusted input, apply principle of least privilege, and replace unsafe APIs."
+
+              diag_code = ai_item.get("diagram_mermaid")
+              if not diag_code and f["flow"]:
+                  steps = " --> ".join(f'"{s}"' for s in f["flow"])
+                  diag_code = f"flowchart LR\n  {steps}"
+
+              diag_html = ""
+              if diag_code:
+                  diag_html = f"""
+                  <div class="diag-wrap">
+                    <div class="sub-lbl">Attack / Data-Flow Diagram</div>
+                    <pre class="mermaid">{html.escape(diag_code)}</pre>
+                  </div>"""
+
+              colors = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c", "MEDIUM": "#b45309", "LOW": "#1d4ed8"}
+              badge_bg = colors.get(sev, "#334155")
+
+              cards.append(f"""
+              <section class="card" data-sev="{sev}" data-scanner="{html.escape(f['scanner'])}" data-q="{html.escape((title + ' ' + f['file'] + ' ' + f['rule_id'] + ' ' + what_it_is).lower())}">
+                <div class="meta-row">
+                  <span class="sev" style="background:{badge_bg};">{sev}</span>
+                  <span class="chip">{html.escape(f['scanner'])}</span>
+                  <code>{html.escape(f['rule_id'])}</code>
+                  <span class="file-loc">{html.escape(f['file'])}:{html.escape(str(f['line']))}</span>
+                </div>
+                <h2>{html.escape(title)}</h2>
+                <p><strong>What the issue is:</strong> {html.escape(what_it_is)}</p>
+                <div class="fix">
+                  <strong>How to fix it:</strong>
+                  <pre class="fix-text">{html.escape(how_to_fix)}</pre>
+                </div>
+                {diag_html}
+              </section>
+              """)
+
+          sev_vals = json.dumps([sev_counter.get(k, 0) for k in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]])
+          sc_labels = json.dumps(list(scanner_counter.keys()))
+          sc_vals = json.dumps(list(scanner_counter.values()))
+          sc_options = "".join(f'<option value="{html.escape(k)}">{html.escape(k)}</option>' for k in scanner_counter.keys())
+          cards_html = "\n".join(cards) if cards else '<div class="ok-box">No vulnerabilities found in combined-sast.sarif.</div>'
+
+          report_html = f"""<!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>AI SAST Security Report</title>
+            <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+            <script type="module">
+              import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+              mermaid.initialize({{ startOnLoad: true, theme: 'neutral' }});
+            </script>
+            <style>
+              body {{ margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #eef2f6; color: #0f172a; }}
+              .hero {{ background: #0f172a; color: #fff; padding: 28px 32px; border-bottom: 5px solid #2563eb; }}
+              .hero h1 {{ margin: 0 0 8px; font-size: 1.85rem; }}
+              .hero p {{ margin: 0; max-width: 920px; color: #e2e8f0; font-size: 1.02rem; }}
+              .wrap {{ max-width: 1220px; margin: 24px auto; padding: 0 20px 56px; }}
+              .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }}
+              .stat {{ background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 16px; }}
+              .stat .n {{ font-size: 2.1rem; font-weight: 800; }}
+              .stat .t {{ font-size: 0.8rem; font-weight: 700; color: #475569; text-transform: uppercase; }}
+              .grid2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; margin-bottom: 20px; }}
+              .box {{ background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 18px; margin-bottom: 20px; }}
+              .box h3 {{ margin: 0 0 12px; font-size: 1.05rem; }}
+              .bar {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }}
+              .bar select, .bar input {{ padding: 10px 12px; border: 2px solid #94a3b8; border-radius: 8px; font-size: 0.95rem; background: #fff; }}
+              .bar input {{ flex: 1; min-width: 240px; }}
+              .card {{ background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 20px; margin-bottom: 16px; }}
+              .meta-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }}
+              .sev {{ color: #fff; font-weight: 800; font-size: 0.78rem; padding: 4px 10px; border-radius: 6px; }}
+              .chip {{ background: #e2e8f0; color: #0f172a; font-weight: 700; font-size: 0.8rem; padding: 3px 8px; border-radius: 6px; }}
+              .file-loc {{ margin-left: auto; font-family: monospace; font-size: 0.9rem; font-weight: 600; }}
+              .card h2 {{ margin: 6px 0 10px; font-size: 1.2rem; }}
+              .fix {{ background: #ecfdf5; border: 2px solid #10b981; border-radius: 8px; padding: 12px 14px; margin-top: 10px; }}
+              .fix-text {{ margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; font-size: 0.95rem; color: #064e3b; }}
+              .diag-wrap {{ margin-top: 14px; padding-top: 12px; border-top: 2px dashed #cbd5e1; }}
+              .sub-lbl {{ font-size: 0.82rem; font-weight: 800; text-transform: uppercase; color: #334155; margin-bottom: 6px; }}
+              .ok-box {{ background: #ecfdf5; border: 2px solid #10b981; padding: 18px; border-radius: 10px; font-weight: 700; color: #065f46; }}
+            </style>
+          </head>
+          <body>
+            <div class="hero">
+              <h1>AI-Generated SAST Security Report</h1>
+              <p>{html.escape(executive_summary)}</p>
+            </div>
+            <div class="wrap">
+              <div class="stats">
+                <div class="stat"><div class="t">Total Issues</div><div class="n">{len(compact_findings)}</div></div>
+                <div class="stat"><div class="t">Critical</div><div class="n" style="color:#b91c1c;">{sev_counter.get("CRITICAL", 0)}</div></div>
+                <div class="stat"><div class="t">High</div><div class="n" style="color:#c2410c;">{sev_counter.get("HIGH", 0)}</div></div>
+                <div class="stat"><div class="t">Medium</div><div class="n" style="color:#b45309;">{sev_counter.get("MEDIUM", 0)}</div></div>
+                <div class="stat"><div class="t">Low</div><div class="n" style="color:#1d4ed8;">{sev_counter.get("LOW", 0)}</div></div>
+              </div>
+
+              <div class="grid2">
+                <div class="box">
+                  <h3>Issues by Severity</h3>
+                  <canvas id="cSev"></canvas>
+                </div>
+                <div class="box">
+                  <h3>Issues by Scanner</h3>
+                  <canvas id="cScan"></canvas>
+                </div>
+              </div>
+
+              <div class="box">
+                <h3>Scan &amp; Remediation Overview Diagram</h3>
+                <pre class="mermaid">{html.escape(architecture_mermaid)}</pre>
+              </div>
+
+              <div class="bar">
+                <select id="fSev">
+                  <option value="ALL">All Severities</option>
+                  <option value="CRITICAL">Critical</option>
+                  <option value="HIGH">High</option>
+                  <option value="MEDIUM">Medium</option>
+                  <option value="LOW">Low</option>
+                </select>
+                <select id="fScan">
+                  <option value="ALL">All Scanners</option>
+                  {sc_options}
+                </select>
+                <input id="fSearch" type="search" placeholder="Filter by rule, file, or explanation..." />
+              </div>
+
+              <div id="cards">{cards_html}</div>
+            </div>
+
+            <script>
+              new Chart(document.getElementById('cSev'), {{
+                type: 'bar',
+                data: {{
+                  labels: ['Critical', 'High', 'Medium', 'Low'],
+                  datasets: [{{ data: {sev_vals}, backgroundColor: ['#b91c1c', '#c2410c', '#b45309', '#1d4ed8'] }}]
+                }},
+                options: {{ plugins: {{ legend: {{ display: false }} }} }}
+              }});
+              new Chart(document.getElementById('cScan'), {{
+                type: 'pie',
+                data: {{
+                  labels: {sc_labels},
+                  datasets: [{{ data: {sc_vals}, backgroundColor: ['#2563eb', '#0d9488', '#7c3aed', '#db2777'] }}]
+                }}
+              }});
+
+              const fSev = document.getElementById('fSev');
+              const fScan = document.getElementById('fScan');
+              const fSearch = document.getElementById('fSearch');
+              const allCards = Array.from(document.querySelectorAll('.card'));
+              function runFilter() {{
+                const s = fSev.value, sc = fScan.value, q = fSearch.value.trim().toLowerCase();
+                for (const c of allCards) {{
+                  const ok = (s === 'ALL' || c.dataset.sev === s) &&
+                             (sc === 'ALL' || c.dataset.scanner === sc) &&
+                             (!q || c.dataset.q.includes(q));
+                  c.style.display = ok ? '' : 'none';
+                }}
+              }}
+              fSev.addEventListener('change', runFilter);
+              fScan.addEventListener('change', runFilter);
+              fSearch.addEventListener('input', runFilter);
+            </script>
+          </body>
+          </html>
+          """
+
+          Path("sast-report.html").write_text(report_html, encoding="utf-8")
+
+      - name: Upload AI HTML Report
+        uses: actions/upload-artifact@v7
+        with:
+          name: ai-sast-html-report
+          path: sast-report.html
