@@ -99,7 +99,7 @@ jobs:
           merge-multiple: false
 
       - name: Combine SARIF files into combined-sast.sarif
-        shell: python3
+        shell: python3 {0}
         run: |
           import glob
           import json
