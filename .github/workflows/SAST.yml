@@ -126,7 +126,7 @@ jobs:
         with:
           name: combined-sast-report
           path: combined-sast.sarif
-  
+          
   #Report generator
   ai-html-report:
     name: AI SAST HTML Report Agent
@@ -207,6 +207,80 @@ jobs:
               cleaned = re.sub(r"\s*```$", "", cleaned)
               return cleaned.strip()
 
+          def build_bar_svg(counts: Counter) -> str:
+              levels = [
+                  ("CRITICAL", "Critical", "#b91c1c"),
+                  ("HIGH", "High", "#c2410c"),
+                  ("MEDIUM", "Medium", "#b45309"),
+                  ("LOW", "Low", "#1d4ed8"),
+              ]
+              max_val = max([counts.get(k, 0) for k, _, _ in levels] + [1])
+              rows = []
+              y = 16
+              for key, label, color in levels:
+                  val = counts.get(key, 0)
+                  bar_w = int((val / max_val) * 260)
+                  rows.append(
+                      f'<text x="8" y="{y + 18}" font-size="13" font-weight="700" fill="#0f172a">{html.escape(label)}</text>'
+                      f'<rect x="92" y="{y + 4}" width="260" height="20" rx="5" fill="#e2e8f0" />'
+                      f'<rect x="92" y="{y + 4}" width="{bar_w}" height="20" rx="5" fill="{color}" />'
+                      f'<text x="362" y="{y + 19}" font-size="13" font-weight="800" fill="#0f172a">{val}</text>'
+                  )
+                  y += 38
+              return f'<svg viewBox="0 0 410 {y + 6}" width="100%" role="img" aria-label="Issues by Severity">{"".join(rows)}</svg>'
+
+          def build_scanner_svg(counts: Counter) -> str:
+              palette = ["#2563eb", "#0d9488", "#7c3aed", "#db2777", "#4f46e5"]
+              items = list(counts.items()) or [("No Findings", 0)]
+              max_val = max([v for _, v in items] + [1])
+              rows = []
+              y = 16
+              for idx, (name, val) in enumerate(items):
+                  color = palette[idx % len(palette)]
+                  bar_w = int((val / max_val) * 210)
+                  short_name = name if len(name) <= 22 else name[:19] + "..."
+                  rows.append(
+                      f'<text x="8" y="{y + 18}" font-size="12" font-weight="700" fill="#0f172a">{html.escape(short_name)}</text>'
+                      f'<rect x="175" y="{y + 4}" width="210" height="20" rx="5" fill="#e2e8f0" />'
+                      f'<rect x="175" y="{y + 4}" width="{bar_w}" height="20" rx="5" fill="{color}" />'
+                      f'<text x="394" y="{y + 19}" font-size="13" font-weight="800" fill="#0f172a">{val}</text>'
+                  )
+                  y += 38
+              return f'<svg viewBox="0 0 430 {max(y + 6, 80)}" width="100%" role="img" aria-label="Issues by Scanner">{"".join(rows)}</svg>'
+
+          def build_flow_svg(nodes: list) -> str:
+              clean_nodes = [str(n).strip() for n in nodes if str(n).strip()][:6]
+              if not clean_nodes:
+                  return ""
+              box_w = 175
+              gap = 42
+              step_x = box_w + gap
+              width = len(clean_nodes) * step_x - gap + 24
+              height = 76
+              parts = [
+                  '<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+                  '<path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/></marker></defs>'
+              ]
+              for i, label in enumerate(clean_nodes):
+                  x = 12 + i * step_x
+                  short_lbl = label if len(label) <= 22 else label[:19] + "..."
+                  parts.append(
+                      f'<rect x="{x}" y="18" width="{box_w}" height="40" rx="8" fill="#f8fafc" stroke="#1e293b" stroke-width="1.8" />'
+                      f'<text x="{x + box_w // 2}" y="43" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">{html.escape(short_lbl)}</text>'
+                  )
+                  if i < len(clean_nodes) - 1:
+                      x1 = x + box_w + 4
+                      x2 = x + step_x - 4
+                      parts.append(
+                          f'<line x1="{x1}" y1="38" x2="{x2}" y2="38" stroke="#334155" stroke-width="2" marker-end="url(#arrow)" />'
+                      )
+              return (
+                  '<div class="diag-wrap">'
+                  '<div class="sub-lbl">Visual Flow Diagram</div>'
+                  f'<div class="svg-scroll"><svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="Flow Diagram">{"".join(parts)}</svg></div>'
+                  '</div>'
+              )
+
           compact_findings = []
           for run in sarif_data.get("runs", []):
               driver = ((run.get("tool") or {}).get("driver") or {})
@@ -247,17 +321,11 @@ jobs:
 
           api_key = os.environ.get("LLM_API_KEY", "").strip()
           model = os.environ.get("LLM_MODEL", "gemini-4-hydrogen").strip()
-          endpoint = os.environ.get("LLM_ENDPOINT", "[https://generativelanguage.googleapis.com/v1beta/openai/chat/completions](https://generativelanguage.googleapis.com/v1beta/openai/chat/completions)").strip()
+          endpoint = os.environ.get("LLM_ENDPOINT", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").strip()
 
           ai_enriched = {}
           executive_summary = "Static analysis results merged from Semgrep and GitHub CodeQL."
-          architecture_mermaid = """flowchart LR
-            Code[Source Code] --> Semgrep[Semgrep Scanner]
-            Code --> CodeQL[CodeQL Scanner]
-            Semgrep --> SARIF[combined-sast.sarif]
-            CodeQL --> SARIF
-            SARIF --> Agent[AI Security Report Agent]
-            Agent --> HTML[sast-report.html]"""
+          pipeline_steps = ["Source Code", "Semgrep + CodeQL", "combined-sast.sarif", "AI Report Agent", "sast-report.html"]
 
           if not api_key:
               print("WARNING: LLM_API_KEY is empty; using SARIF-based severities and rule-specific fixes.")
@@ -274,7 +342,7 @@ jobs:
                       "Return ONLY valid JSON (no markdown fences) with this exact schema:\n"
                       "{\n"
                       '  "executive_summary": "2-3 sentences summarizing overall risk and top priorities",\n'
-                      '  "architecture_mermaid": "valid Mermaid flowchart LR string",\n'
+                      '  "flow_steps": ["Step 1", "Step 2", "Step 3", "Step 4"],\n'
                       '  "items": [\n'
                       "    {\n"
                       '      "index": 0,\n'
@@ -282,7 +350,7 @@ jobs:
                       '      "severity": "CRITICAL|HIGH|MEDIUM|LOW",\n'
                       '      "what_it_is": "clear explanation of the issue and real-world impact",\n'
                       '      "how_to_fix": "specific remediation steps and safe coding guidance tailored to this finding",\n'
-                      '      "diagram_mermaid": "optional short Mermaid flowchart LR string or null"\n'
+                      '      "flow_steps": ["Source", "Processing", "Sink", "Fix"]\n'
                       "    }\n"
                       "  ]\n"
                       "}\n\n"
@@ -314,8 +382,8 @@ jobs:
                           parsed = json.loads(strip_code_fences(content))
                           if start == 0 and parsed.get("executive_summary"):
                               executive_summary = parsed["executive_summary"]
-                          if start == 0 and parsed.get("architecture_mermaid"):
-                              architecture_mermaid = parsed["architecture_mermaid"]
+                          if start == 0 and isinstance(parsed.get("flow_steps"), list) and parsed["flow_steps"]:
+                              pipeline_steps = parsed["flow_steps"]
                           batch_matched = 0
                           for item in parsed.get("items") or []:
                               if isinstance(item, dict) and isinstance(item.get("index"), int):
@@ -347,114 +415,98 @@ jobs:
               what_it_is = ai_item.get("what_it_is") or f["message"]
               how_to_fix = ai_item.get("how_to_fix") or rule_specific_fix(f["rule_id"], f["message"])
 
-              diag_code = ai_item.get("diagram_mermaid")
-              if not diag_code and f["flow"]:
-                  steps = " --> ".join(f'"{s}"' for s in f["flow"])
-                  diag_code = f"flowchart LR\n  {steps}"
-
-              diag_html = ""
-              if diag_code:
-                  diag_html = f"""
-                  <div class="diag-wrap">
-                    <div class="sub-lbl">Attack / Data-Flow Diagram</div>
-                    <pre class="mermaid">{html.escape(diag_code)}</pre>
-                  </div>"""
+              item_flow = ai_item.get("flow_steps") if isinstance(ai_item.get("flow_steps"), list) and ai_item.get("flow_steps") else f["flow"]
+              diag_html = build_flow_svg(item_flow or [])
 
               colors = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c", "MEDIUM": "#b45309", "LOW": "#1d4ed8"}
               badge_bg = colors.get(sev, "#334155")
 
-              cards.append(f"""
-              <section class="card" data-sev="{sev}" data-scanner="{html.escape(f['scanner'])}" data-q="{html.escape((title + ' ' + f['file'] + ' ' + f['rule_id'] + ' ' + what_it_is).lower())}">
-                <div class="meta-row">
-                  <span class="sev" style="background:{badge_bg};">{sev}</span>
-                  <span class="chip">{html.escape(f['scanner'])}</span>
-                  <code>{html.escape(f['rule_id'])}</code>
-                  <span class="file-loc">{html.escape(f['file'])}:{html.escape(str(f['line']))}</span>
-                </div>
-                <h2>{html.escape(title)}</h2>
-                <p><strong>What the issue is:</strong> {html.escape(what_it_is)}</p>
-                <div class="fix">
-                  <strong>How to fix it:</strong>
-                  <pre class="fix-text">{html.escape(how_to_fix)}</pre>
-                </div>
-                {diag_html}
-              </section>
-              """)
+              cards.append(
+                  f'<section class="card" data-sev="{sev}" data-scanner="{html.escape(f["scanner"])}" '
+                  f'data-q="{html.escape((title + " " + f["file"] + " " + f["rule_id"] + " " + what_it_is).lower())}">'
+                  f'<div class="meta-row">'
+                  f'<span class="sev" style="background:{badge_bg};">{sev}</span>'
+                  f'<span class="chip">{html.escape(f["scanner"])}</span>'
+                  f'<code>{html.escape(f["rule_id"])}</code>'
+                  f'<span class="file-loc">{html.escape(f["file"])}:{html.escape(str(f["line"]))}</span>'
+                  f'</div>'
+                  f'<h2>{html.escape(title)}</h2>'
+                  f'<p><strong>What the issue is:</strong> {html.escape(what_it_is)}</p>'
+                  f'<div class="fix"><strong>How to fix it:</strong><pre class="fix-text">{html.escape(how_to_fix)}</pre></div>'
+                  f'{diag_html}'
+                  f'</section>'
+              )
 
-          sev_vals = json.dumps([sev_counter.get(k, 0) for k in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]])
-          sc_labels = json.dumps(list(scanner_counter.keys()))
-          sc_vals = json.dumps(list(scanner_counter.values()))
+          sev_svg = build_bar_svg(sev_counter)
+          scanner_svg = build_scanner_svg(scanner_counter)
+          overview_svg = build_flow_svg(pipeline_steps)
           sc_options = "".join(f'<option value="{html.escape(k)}">{html.escape(k)}</option>' for k in scanner_counter.keys())
           cards_html = "\n".join(cards) if cards else '<div class="ok-box">No vulnerabilities found in combined-sast.sarif.</div>'
 
-          report_html = f"""<!DOCTYPE html>
+          template = """<!DOCTYPE html>
           <html lang="en">
           <head>
             <meta charset="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0" />
             <title>AI SAST Security Report</title>
-            <script src="[https://cdn.jsdelivr.net/npm/chart.js](https://cdn.jsdelivr.net/npm/chart.js)"></script>
-            <script type="module">
-              import mermaid from '[https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs](https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs)';
-              mermaid.initialize({{ startOnLoad: true, theme: 'neutral' }});
-            </script>
             <style>
-              body {{ margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #eef2f6; color: #0f172a; }}
-              .hero {{ background: #0f172a; color: #fff; padding: 28px 32px; border-bottom: 5px solid #2563eb; }}
-              .hero h1 {{ margin: 0 0 8px; font-size: 1.85rem; }}
-              .hero p {{ margin: 0; max-width: 920px; color: #e2e8f0; font-size: 1.02rem; }}
-              .wrap {{ max-width: 1220px; margin: 24px auto; padding: 0 20px 56px; }}
-              .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }}
-              .stat {{ background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 16px; }}
-              .stat .n {{ font-size: 2.1rem; font-weight: 800; }}
-              .stat .t {{ font-size: 0.8rem; font-weight: 700; color: #475569; text-transform: uppercase; }}
-              .grid2 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; margin-bottom: 20px; }}
-              .box {{ background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 18px; margin-bottom: 20px; }}
-              .box h3 {{ margin: 0 0 12px; font-size: 1.05rem; }}
-              .bar {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }}
-              .bar select, .bar input {{ padding: 10px 12px; border: 2px solid #94a3b8; border-radius: 8px; font-size: 0.95rem; background: #fff; }}
-              .bar input {{ flex: 1; min-width: 240px; }}
-              .card {{ background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 20px; margin-bottom: 16px; }}
-              .meta-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }}
-              .sev {{ color: #fff; font-weight: 800; font-size: 0.78rem; padding: 4px 10px; border-radius: 6px; }}
-              .chip {{ background: #e2e8f0; color: #0f172a; font-weight: 700; font-size: 0.8rem; padding: 3px 8px; border-radius: 6px; }}
-              .file-loc {{ margin-left: auto; font-family: monospace; font-size: 0.9rem; font-weight: 600; }}
-              .card h2 {{ margin: 6px 0 10px; font-size: 1.2rem; }}
-              .fix {{ background: #ecfdf5; border: 2px solid #10b981; border-radius: 8px; padding: 12px 14px; margin-top: 10px; }}
-              .fix-text {{ margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; font-size: 0.95rem; color: #064e3b; }}
-              .diag-wrap {{ margin-top: 14px; padding-top: 12px; border-top: 2px dashed #cbd5e1; }}
-              .sub-lbl {{ font-size: 0.82rem; font-weight: 800; text-transform: uppercase; color: #334155; margin-bottom: 6px; }}
-              .ok-box {{ background: #ecfdf5; border: 2px solid #10b981; padding: 18px; border-radius: 10px; font-weight: 700; color: #065f46; }}
+              body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #eef2f6; color: #0f172a; }
+              .hero { background: #0f172a; color: #fff; padding: 28px 32px; border-bottom: 5px solid #2563eb; }
+              .hero h1 { margin: 0 0 8px; font-size: 1.85rem; }
+              .hero p { margin: 0; max-width: 920px; color: #e2e8f0; font-size: 1.02rem; }
+              .wrap { max-width: 1220px; margin: 24px auto; padding: 0 20px 56px; }
+              .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
+              .stat { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 16px; }
+              .stat .n { font-size: 2.1rem; font-weight: 800; }
+              .stat .t { font-size: 0.8rem; font-weight: 700; color: #475569; text-transform: uppercase; }
+              .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; margin-bottom: 20px; }
+              .box { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 18px; margin-bottom: 20px; }
+              .box h3 { margin: 0 0 12px; font-size: 1.05rem; }
+              .bar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+              .bar select, .bar input { padding: 10px 12px; border: 2px solid #94a3b8; border-radius: 8px; font-size: 0.95rem; background: #fff; }
+              .bar input { flex: 1; min-width: 240px; }
+              .card { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+              .meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+              .sev { color: #fff; font-weight: 800; font-size: 0.78rem; padding: 4px 10px; border-radius: 6px; }
+              .chip { background: #e2e8f0; color: #0f172a; font-weight: 700; font-size: 0.8rem; padding: 3px 8px; border-radius: 6px; }
+              .file-loc { margin-left: auto; font-family: monospace; font-size: 0.9rem; font-weight: 600; }
+              .card h2 { margin: 6px 0 10px; font-size: 1.2rem; }
+              .fix { background: #ecfdf5; border: 2px solid #10b981; border-radius: 8px; padding: 12px 14px; margin-top: 10px; }
+              .fix-text { margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; font-size: 0.95rem; color: #064e3b; }
+              .diag-wrap { margin-top: 14px; padding-top: 12px; border-top: 2px dashed #cbd5e1; }
+              .sub-lbl { font-size: 0.82rem; font-weight: 800; text-transform: uppercase; color: #334155; margin-bottom: 6px; }
+              .svg-scroll { overflow-x: auto; padding-bottom: 4px; }
+              .ok-box { background: #ecfdf5; border: 2px solid #10b981; padding: 18px; border-radius: 10px; font-weight: 700; color: #065f46; }
             </style>
           </head>
           <body>
             <div class="hero">
               <h1>AI-Generated SAST Security Report</h1>
-              <p>{html.escape(executive_summary)}</p>
+              <p>__EXEC_SUMMARY__</p>
             </div>
             <div class="wrap">
               <div class="stats">
-                <div class="stat"><div class="t">Total Issues</div><div class="n">{len(compact_findings)}</div></div>
-                <div class="stat"><div class="t">Critical</div><div class="n" style="color:#b91c1c;">{sev_counter.get("CRITICAL", 0)}</div></div>
-                <div class="stat"><div class="t">High</div><div class="n" style="color:#c2410c;">{sev_counter.get("HIGH", 0)}</div></div>
-                <div class="stat"><div class="t">Medium</div><div class="n" style="color:#b45309;">{sev_counter.get("MEDIUM", 0)}</div></div>
-                <div class="stat"><div class="t">Low</div><div class="n" style="color:#1d4ed8;">{sev_counter.get("LOW", 0)}</div></div>
+                <div class="stat"><div class="t">Total Issues</div><div class="n">__TOTAL_COUNT__</div></div>
+                <div class="stat"><div class="t">Critical</div><div class="n" style="color:#b91c1c;">__CRIT_COUNT__</div></div>
+                <div class="stat"><div class="t">High</div><div class="n" style="color:#c2410c;">__HIGH_COUNT__</div></div>
+                <div class="stat"><div class="t">Medium</div><div class="n" style="color:#b45309;">__MED_COUNT__</div></div>
+                <div class="stat"><div class="t">Low</div><div class="n" style="color:#1d4ed8;">__LOW_COUNT__</div></div>
               </div>
 
               <div class="grid2">
                 <div class="box">
                   <h3>Issues by Severity</h3>
-                  <canvas id="cSev"></canvas>
+                  __SEV_SVG__
                 </div>
                 <div class="box">
                   <h3>Issues by Scanner</h3>
-                  <canvas id="cScan"></canvas>
+                  __SCANNER_SVG__
                 </div>
               </div>
 
               <div class="box">
                 <h3>Scan &amp; Remediation Overview Diagram</h3>
-                <pre class="mermaid">{html.escape(architecture_mermaid)}</pre>
+                __OVERVIEW_SVG__
               </div>
 
               <div class="bar">
@@ -467,57 +519,61 @@ jobs:
                 </select>
                 <select id="fScan">
                   <option value="ALL">All Scanners</option>
-                  {sc_options}
+                  __SCANNER_OPTIONS__
                 </select>
                 <input id="fSearch" type="search" placeholder="Filter by rule, file, or explanation..." />
               </div>
 
-              <div id="cards">{cards_html}</div>
+              <div id="cards">__CARDS_HTML__</div>
             </div>
 
             <script>
-              new Chart(document.getElementById('cSev'), {{
-                type: 'bar',
-                data: {{
-                  labels: ['Critical', 'High', 'Medium', 'Low'],
-                  datasets: [{{ data: {sev_vals}, backgroundColor: ['#b91c1c', '#c2410c', '#b45309', '#1d4ed8'] }}]
-                }},
-                options: {{ plugins: {{ legend: {{ display: false }} }} }}
-              }});
-              new Chart(document.getElementById('cScan'), {{
-                type: 'pie',
-                data: {{
-                  labels: {sc_labels},
-                  datasets: [{{ data: {sc_vals}, backgroundColor: ['#2563eb', '#0d9488', '#7c3aed', '#db2777'] }}]
-                }}
-              }});
+              (function () {
+                const fSev = document.getElementById('fSev');
+                const fScan = document.getElementById('fScan');
+                const fSearch = document.getElementById('fSearch');
+                const allCards = Array.from(document.querySelectorAll('.card'));
 
-              const fSev = document.getElementById('fSev');
-              const fScan = document.getElementById('fScan');
-              const fSearch = document.getElementById('fSearch');
-              const allCards = Array.from(document.querySelectorAll('.card'));
-              function runFilter() {{
-                const s = fSev.value, sc = fScan.value, q = fSearch.value.trim().toLowerCase();
-                for (const c of allCards) {{
-                  const ok = (s === 'ALL' || c.dataset.sev === s) &&
-                             (sc === 'ALL' || c.dataset.scanner === sc) &&
-                             (!q || c.dataset.q.includes(q));
-                  c.style.display = ok ? '' : 'none';
-                }}
-              }}
-              fSev.addEventListener('change', runFilter);
-              fScan.addEventListener('change', runFilter);
-              fSearch.addEventListener('input', runFilter);
+                function runFilter() {
+                  const s = fSev ? fSev.value : 'ALL';
+                  const sc = fScan ? fScan.value : 'ALL';
+                  const q = fSearch ? fSearch.value.trim().toLowerCase() : '';
+                  for (const c of allCards) {
+                    const ok = (s === 'ALL' || c.dataset.sev === s) &&
+                               (sc === 'ALL' || c.dataset.scanner === sc) &&
+                               (!q || (c.dataset.q || '').includes(q));
+                    c.style.display = ok ? '' : 'none';
+                  }
+                }
+
+                if (fSev) fSev.addEventListener('change', runFilter);
+                if (fScan) fScan.addEventListener('change', runFilter);
+                if (fSearch) fSearch.addEventListener('input', runFilter);
+              })();
             </script>
           </body>
-          </html>
-          """
+          </html>"""
+
+          report_html = (
+              template
+              .replace("__EXEC_SUMMARY__", html.escape(executive_summary))
+              .replace("__TOTAL_COUNT__", str(len(compact_findings)))
+              .replace("__CRIT_COUNT__", str(sev_counter.get("CRITICAL", 0)))
+              .replace("__HIGH_COUNT__", str(sev_counter.get("HIGH", 0)))
+              .replace("__MED_COUNT__", str(sev_counter.get("MEDIUM", 0)))
+              .replace("__LOW_COUNT__", str(sev_counter.get("LOW", 0)))
+              .replace("__SEV_SVG__", sev_svg)
+              .replace("__SCANNER_SVG__", scanner_svg)
+              .replace("__OVERVIEW_SVG__", overview_svg)
+              .replace("__SCANNER_OPTIONS__", sc_options)
+              .replace("__CARDS_HTML__", cards_html)
+          )
 
           Path("sast-report.html").write_text(report_html, encoding="utf-8")
+          print("Successfully wrote sast-report.html")
 
       - name: Upload AI HTML Report
         uses: actions/upload-artifact@v7
         with:
           name: ai-sast-html-report
           path: sast-report.html
-
