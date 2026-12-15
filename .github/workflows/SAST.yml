@@ -1,0 +1,128 @@
+name: "Combined SAST (Single Merged File)"
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "34 2 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    name: semgrep/ci
+    runs-on: ubuntu-latest
+    env:
+      SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run Semgrep and export SARIF
+        run: semgrep ci --sarif --sarif-output=semgrep.sarif
+
+      - name: Upload Semgrep SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sarif-semgrep
+          path: semgrep.sarif
+          if-no-files-found: ignore
+
+  codeql-analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    permissions:
+      security-events: write
+      packages: read
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: python
+            build-mode: none
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Run manual build steps
+        if: matrix.build-mode == 'manual'
+        shell: bash
+        run: |
+          echo 'Replace this step with build commands for manual build mode.'
+          exit 1
+
+      - name: Perform CodeQL Analysis
+        id: analyze
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          output: ./codeql-sarif-${{ matrix.language }}
+
+      - name: Upload CodeQL SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sarif-codeql-${{ matrix.language }}
+          path: ./codeql-sarif-${{ matrix.language }}/*.sarif
+          if-no-files-found: ignore
+
+  merge-sarif:
+    name: Merge SARIF into One File
+    needs: [semgrep, codeql-analyze]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all SARIF artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./sarif-inputs
+          merge-multiple: false
+
+      - name: Combine SARIF files into combined-sast.sarif
+        shell: python3
+        run: |
+          import glob
+          import json
+
+          sarif_files = sorted(glob.glob("./sarif-inputs/**/*.sarif", recursive=True))
+          merged = {
+              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [],
+          }
+
+          for path in sarif_files:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              merged["runs"].extend(data.get("runs", []))
+
+          with open("combined-sast.sarif", "w", encoding="utf-8") as f:
+              json.dump(merged, f, indent=2)
+
+          print(f"Merged {len(sarif_files)} SARIF file(s) with {len(merged['runs'])} total run(s).")
+
+      - name: Upload single combined SARIF file
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-sast-report
+          path: combined-sast.sarif
