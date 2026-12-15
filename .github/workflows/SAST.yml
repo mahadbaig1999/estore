@@ -150,12 +150,62 @@ jobs:
           import html
           import json
           import os
+          import re
+          import urllib.error
           import urllib.request
           from collections import Counter
           from pathlib import Path
 
           sarif_path = Path("./sast-report-in/combined-sast.sarif")
           sarif_data = json.loads(sarif_path.read_text(encoding="utf-8")) if sarif_path.exists() else {"runs": []}
+
+          def sarif_severity(level: str, sec_sev, rule_id: str, msg: str) -> str:
+              if sec_sev is not None:
+                  try:
+                      score = float(sec_sev)
+                      if score >= 9.0:
+                          return "CRITICAL"
+                      if score >= 7.0:
+                          return "HIGH"
+                      if score >= 4.0:
+                          return "MEDIUM"
+                      if score > 0.0:
+                          return "LOW"
+                  except (ValueError, TypeError):
+                      pass
+              text = f"{rule_id} {msg}".lower()
+              if any(k in text for k in ("sql-injection", "command-injection", "rce", "hardcoded-secret", "private-key")):
+                  return "HIGH"
+              lvl = (level or "").lower()
+              if lvl in ("error", "very-high"):
+                  return "HIGH"
+              if lvl in ("note", "low"):
+                  return "LOW"
+              return "MEDIUM"
+
+          def rule_specific_fix(rule_id: str, msg: str) -> str:
+              t = f"{rule_id} {msg}".lower()
+              if "sql" in t:
+                  return "Replace string-built SQL queries with parameterized queries or prepared statements and bound parameters."
+              if "command" in t or "shell" in t or "subprocess" in t:
+                  return "Avoid shell=True and dynamic command strings; pass explicit argument arrays to safe process APIs and validate inputs."
+              if "xss" in t or "cross-site" in t or "html" in t:
+                  return "Apply context-aware output encoding or a vetted HTML sanitizer before rendering untrusted data in the DOM/HTML."
+              if "path" in t or "traversal" in t or "zip" in t:
+                  return "Normalize paths with realpath/resolve, verify they stay inside the allowed root directory, and block '..' segments."
+              if "secret" in t or "password" in t or "token" in t or "key" in t:
+                  return "Revoke and rotate the exposed credential immediately, remove it from source/git history, and load it from a secret store."
+              if "crypto" in t or "hash" in t or "md5" in t or "sha1" in t or "cipher" in t:
+                  return "Upgrade weak hashing/encryption algorithms (such as MD5, SHA-1, or ECB mode) to SHA-256+ or AES-GCM with a secure random nonce/salt."
+              if "deserial" in t or "pickle" in t or "yaml.load" in t:
+                  return "Use safe data parsers (such as yaml.safe_load or JSON schema validation) instead of unsafe deserializers on untrusted input."
+              return f"Review rule '{rule_id}' for {msg[:140]}: validate/sanitize untrusted inputs and use safe framework APIs."
+
+          def strip_code_fences(raw: str) -> str:
+              cleaned = raw.strip()
+              cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+              cleaned = re.sub(r"\s*```$", "", cleaned)
+              return cleaned.strip()
 
           compact_findings = []
           for run in sarif_data.get("runs", []):
@@ -191,13 +241,13 @@ jobs:
                       "line": line,
                       "level": res.get("level") or props.get("problem.severity") or "warning",
                       "security_severity": props.get("security-severity"),
-                      "message": msg[:400],
+                      "message": msg[:500],
                       "flow": flow,
                   })
 
           api_key = os.environ.get("LLM_API_KEY", "").strip()
-          model = os.environ.get("LLM_MODEL", "gpt-4o-mini").strip()
-          endpoint = os.environ.get("LLM_ENDPOINT", "https://api.openai.com/v1/chat/completions").strip()
+          model = os.environ.get("LLM_MODEL", "gemini-4-hydrogen").strip()
+          endpoint = os.environ.get("LLM_ENDPOINT", "[https://generativelanguage.googleapis.com/v1beta/openai/chat/completions](https://generativelanguage.googleapis.com/v1beta/openai/chat/completions)").strip()
 
           ai_enriched = {}
           executive_summary = "Static analysis results merged from Semgrep and GitHub CodeQL."
@@ -209,60 +259,76 @@ jobs:
             SARIF --> Agent[AI Security Report Agent]
             Agent --> HTML[sast-report.html]"""
 
-          if api_key and compact_findings:
-              batch = compact_findings[:40]
-              prompt = (
-                  "You are an application security engineer creating a clear, high-visibility SAST report.\n"
-                  "Return ONLY valid JSON with this schema:\n"
-                  "{\n"
-                  '  "executive_summary": "2-3 clear sentences on overall risk and top priorities",\n'
-                  '  "architecture_mermaid": "valid Mermaid flowchart TD or LR string showing risk/remediation flow",\n'
-                  '  "items": [\n'
-                  "    {\n"
-                  '      "index": 0,\n'
-                  '      "title": "short clear title",\n'
-                  '      "severity": "CRITICAL|HIGH|MEDIUM|LOW",\n'
-                  '      "what_it_is": "plain-language explanation of the vulnerability and attacker impact",\n'
-                  '      "how_to_fix": "concrete remediation steps and safe pattern example",\n'
-                  '      "diagram_mermaid": "optional short Mermaid flowchart LR string or null"\n'
-                  "    }\n"
-                  "  ]\n"
-                  "}\n\n"
-                  f"Findings JSON:\n{json.dumps(batch)}"
-              )
+          if not api_key:
+              print("WARNING: LLM_API_KEY is empty; using SARIF-based severities and rule-specific fixes.")
+          elif compact_findings:
+              batch_size = 15
+              max_items = min(len(compact_findings), 60)
+              for start in range(0, max_items, batch_size):
+                  batch = [
+                      {"index": i, **compact_findings[i]}
+                      for i in range(start, min(start + batch_size, max_items))
+                  ]
+                  prompt = (
+                      "You are an application security engineer creating a clear, high-visibility SAST report.\n"
+                      "Return ONLY valid JSON (no markdown fences) with this exact schema:\n"
+                      "{\n"
+                      '  "executive_summary": "2-3 sentences summarizing overall risk and top priorities",\n'
+                      '  "architecture_mermaid": "valid Mermaid flowchart LR string",\n'
+                      '  "items": [\n'
+                      "    {\n"
+                      '      "index": 0,\n'
+                      '      "title": "concise vulnerability title",\n'
+                      '      "severity": "CRITICAL|HIGH|MEDIUM|LOW",\n'
+                      '      "what_it_is": "clear explanation of the issue and real-world impact",\n'
+                      '      "how_to_fix": "specific remediation steps and safe coding guidance tailored to this finding",\n'
+                      '      "diagram_mermaid": "optional short Mermaid flowchart LR string or null"\n'
+                      "    }\n"
+                      "  ]\n"
+                      "}\n\n"
+                      f"Findings batch JSON:\n{json.dumps(batch)}"
+                  )
 
-              req = urllib.request.Request(
-                  endpoint,
-                  data=json.dumps({
-                      "model": model,
-                      "temperature": 0.2,
-                      "response_format": {"type": "json_object"},
-                      "messages": [
-                          {"role": "system", "content": "Output strictly valid JSON matching the requested schema."},
-                          {"role": "user", "content": prompt},
-                      ],
-                  }).encode("utf-8"),
-                  headers={
-                      "Authorization": f"Bearer {api_key}",
-                      "Content-Type": "application/json",
-                  },
-                  method="POST",
-              )
+                  req = urllib.request.Request(
+                      endpoint,
+                      data=json.dumps({
+                          "model": model,
+                          "temperature": 0.2,
+                          "response_format": {"type": "json_object"},
+                          "messages": [
+                              {"role": "system", "content": "Output strictly valid JSON matching the requested schema."},
+                              {"role": "user", "content": prompt},
+                          ],
+                      }).encode("utf-8"),
+                      headers={
+                          "Authorization": f"Bearer {api_key}",
+                          "Content-Type": "application/json",
+                      },
+                      method="POST",
+                  )
 
-              try:
-                  with urllib.request.urlopen(req, timeout=60) as resp:
-                      body = json.loads(resp.read().decode("utf-8"))
-                      content = body["choices"][0]["message"]["content"]
-                      parsed = json.loads(content)
-                      if parsed.get("executive_summary"):
-                          executive_summary = parsed["executive_summary"]
-                      if parsed.get("architecture_mermaid"):
-                          architecture_mermaid = parsed["architecture_mermaid"]
-                      for item in parsed.get("items") or []:
-                          if isinstance(item, dict) and isinstance(item.get("index"), int):
-                              ai_enriched[item["index"]] = item
-              except Exception as exc:
-                  executive_summary = f"AI enrichment fallback ({html.escape(str(exc))}). Showing deterministic SARIF analysis."
+                  try:
+                      with urllib.request.urlopen(req, timeout=90) as resp:
+                          body = json.loads(resp.read().decode("utf-8"))
+                          content = body["choices"][0]["message"]["content"]
+                          parsed = json.loads(strip_code_fences(content))
+                          if start == 0 and parsed.get("executive_summary"):
+                              executive_summary = parsed["executive_summary"]
+                          if start == 0 and parsed.get("architecture_mermaid"):
+                              architecture_mermaid = parsed["architecture_mermaid"]
+                          batch_matched = 0
+                          for item in parsed.get("items") or []:
+                              if isinstance(item, dict) and isinstance(item.get("index"), int):
+                                  ai_enriched[item["index"]] = item
+                                  batch_matched += 1
+                          print(f"Batch {start}..{start + len(batch) - 1}: enriched {batch_matched} finding(s) via {model}.")
+                  except urllib.error.HTTPError as exc:
+                      err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                      print(f"HTTP error {exc.code} on batch starting at {start}: {err_body}")
+                  except Exception as exc:
+                      print(f"AI enrichment error on batch starting at {start}: {type(exc).__name__}: {exc}")
+
+          print(f"Total AI-enriched findings: {len(ai_enriched)} / {len(compact_findings)}")
 
           cards = []
           sev_counter = Counter()
@@ -270,15 +336,16 @@ jobs:
 
           for idx, f in enumerate(compact_findings):
               ai_item = ai_enriched.get(idx, {})
-              sev = (ai_item.get("severity") or ("HIGH" if f["level"] == "error" else "MEDIUM")).upper()
+              fallback_sev = sarif_severity(f["level"], f["security_severity"], f["rule_id"], f["message"])
+              sev = (ai_item.get("severity") or fallback_sev).upper()
               if sev not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
-                  sev = "MEDIUM"
+                  sev = fallback_sev
               sev_counter[sev] += 1
               scanner_counter[f["scanner"]] += 1
 
               title = ai_item.get("title") or f["rule_id"]
               what_it_is = ai_item.get("what_it_is") or f["message"]
-              how_to_fix = ai_item.get("how_to_fix") or "Validate untrusted input, apply principle of least privilege, and replace unsafe APIs."
+              how_to_fix = ai_item.get("how_to_fix") or rule_specific_fix(f["rule_id"], f["message"])
 
               diag_code = ai_item.get("diagram_mermaid")
               if not diag_code and f["flow"]:
@@ -326,9 +393,9 @@ jobs:
             <meta charset="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0" />
             <title>AI SAST Security Report</title>
-            <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+            <script src="[https://cdn.jsdelivr.net/npm/chart.js](https://cdn.jsdelivr.net/npm/chart.js)"></script>
             <script type="module">
-              import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+              import mermaid from '[https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs](https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs)';
               mermaid.initialize({{ startOnLoad: true, theme: 'neutral' }});
             </script>
             <style>
@@ -453,3 +520,4 @@ jobs:
         with:
           name: ai-sast-html-report
           path: sast-report.html
+
