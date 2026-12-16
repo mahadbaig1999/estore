@@ -130,11 +130,11 @@ jobs:
       - name: Run Snyk to check for vulnerabilities (SARIF)
         id: snyk_scan
         continue-on-error: true
-        uses: snyk/actions/python-3.9@master
+        uses: snyk/actions/python@master
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         with:
-          args: --sarif-file-output=snyk.sarif
+          args: --file=requirements.txt --skip-unresolved --sarif-file-output=snyk.sarif
 
       - name: Upload Snyk SARIF artifact
         if: always()
