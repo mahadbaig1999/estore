@@ -155,7 +155,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-      LLM_MODEL: gemini-4-hydrogen
+      LLM_MODEL: gemini-3.5-flash-lite
       LLM_ENDPOINT: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
     steps:
       - name: Download all individual SARIF artifacts
