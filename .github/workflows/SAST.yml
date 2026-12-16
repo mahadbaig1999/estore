@@ -127,7 +127,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Run Snyk to check for vulnerabilities (SARIF)
+      - name: Run Snyk to check for vulnerabilities
         id: snyk_scan
         continue-on-error: true
         uses: snyk/actions/python-3.11@master
@@ -179,6 +179,8 @@ jobs:
 
           sarif_files = sorted(glob.glob("./sarif-inputs/**/*.sarif", recursive=True))
           print(f"Found {len(sarif_files)} individual SARIF file(s): {sarif_files}")
+
+          SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
           def sarif_severity(level: str, sec_sev, rule_id: str, msg: str) -> str:
               if sec_sev is not None:
@@ -348,16 +350,6 @@ jobs:
                       msg = ((res.get("message") or {}).get("text") or ((rule.get("shortDescription") or {}).get("text")) or rule_id)
                       props = {**(rule.get("properties") or {}), **(res.get("properties") or {})}
 
-                      flow = []
-                      for cf in (res.get("codeFlows") or [])[:1]:
-                          for tf in (cf.get("threadFlows") or [])[:1]:
-                              for step in (tf.get("locations") or [])[:6]:
-                                  pl = ((step.get("location") or {}).get("physicalLocation") or {})
-                                  u = ((pl.get("artifactLocation") or {}).get("uri") or "")
-                                  ln = ((pl.get("region") or {}).get("startLine") or "")
-                                  if u:
-                                      flow.append(f"{u}:{ln}" if ln else u)
-
                       compact_findings.append({
                           "source_artifact": artifact_folder,
                           "scanner": scanner_label,
@@ -367,55 +359,66 @@ jobs:
                           "level": res.get("level") or props.get("problem.severity") or "warning",
                           "security_severity": props.get("security-severity"),
                           "message": msg[:500],
-                          "flow": flow,
                       })
 
+          def sort_key(item: dict):
+              sev = sarif_severity(item["level"], item["security_severity"], item["rule_id"], item["message"])
+              rank = SEVERITY_ORDER.get(sev, 99)
+              try:
+                  line_num = int(item.get("line") or 0)
+              except (ValueError, TypeError):
+                  line_num = 0
+              return (
+                  rank,
+                  str(item.get("scanner") or ""),
+                  str(item.get("file") or ""),
+                  line_num,
+                  str(item.get("rule_id") or ""),
+              )
+
+          compact_findings.sort(key=sort_key)
+
           api_key = os.environ.get("LLM_API_KEY", "").strip()
-          model = os.environ.get("LLM_MODEL", "gemini-4-hydrogen").strip()
+          model = os.environ.get("LLM_MODEL", "gemini-3.5-flash-lite").strip()
           endpoint = os.environ.get("LLM_ENDPOINT", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").strip()
 
           ai_enriched = {}
           executive_summary = (
               f"Unified security report synthesized from {len(source_outputs)} "
-              f"individual scanner output(s) across {len(compact_findings)} finding(s)."
+              f"scanner output(s) across {len(compact_findings)} total finding(s)."
           )
-          pipeline_steps = [s["artifact"] for s in source_outputs] + ["AI Report Agent", "sast-report.html"]
 
-          ai_status_mode = "fallback"
-          ai_status_detail = "LLM_API_KEY not configured; used deterministic SARIF severity and rule-specific remediation rules."
-          batches_attempted = 0
-          batches_succeeded = 0
+          seen_artifacts = []
+          for s in source_outputs:
+              art = (s.get("artifact") or "").strip()
+              if art and art not in seen_artifacts:
+                  seen_artifacts.append(art)
+          pipeline_steps = seen_artifacts + ["AI Report Agent", "sast-report.html"]
+
           summary_set = False
-
           max_ai_items = 60
-          truncated_count = max(0, len(compact_findings) - max_ai_items)
 
-          if not api_key:
-              print("WARNING: LLM_API_KEY is empty; using SARIF-based severities and rule-specific fixes.")
-          elif compact_findings:
+          if api_key and compact_findings:
               batch_size = 15
               max_items = min(len(compact_findings), max_ai_items)
               for start in range(0, max_items, batch_size):
-                  batches_attempted += 1
                   batch = [
                       {"index": i, **compact_findings[i]}
                       for i in range(start, min(start + batch_size, max_items))
                   ]
                   prompt = (
                       "You are an application security engineer synthesizing multiple separate SAST, container, and dependency "
-                      "scanner outputs (Semgrep, CodeQL, Trivy, Snyk) into one unified, high-visibility HTML report.\n"
+                      "scanner outputs (Semgrep, CodeQL, Trivy, Snyk Python) into one unified, high-visibility HTML report.\n"
                       "Return ONLY valid JSON (no markdown fences) with this exact schema:\n"
                       "{\n"
                       '  "executive_summary": "2-3 sentences summarizing cross-scanner findings and top priorities",\n'
-                      '  "flow_steps": ["Input 1", "Input 2", "AI Synthesis", "sast-report.html"],\n'
                       '  "items": [\n'
                       "    {\n"
                       '      "index": 0,\n'
                       '      "title": "concise vulnerability title",\n'
                       '      "severity": "CRITICAL|HIGH|MEDIUM|LOW",\n'
                       '      "what_it_is": "clear explanation of the issue and real-world impact",\n'
-                      '      "how_to_fix": "specific remediation steps and safe coding guidance tailored to this finding",\n'
-                      '      "flow_steps": ["Source", "Processing", "Sink", "Fix"]\n'
+                      '      "how_to_fix": "specific remediation steps and safe coding guidance tailored to this finding"\n'
                       "    }\n"
                       "  ]\n"
                       "}\n\n"
@@ -449,59 +452,26 @@ jobs:
                           if not summary_set and isinstance(parsed.get("executive_summary"), str) and parsed["executive_summary"].strip():
                               executive_summary = parsed["executive_summary"].strip()
                               summary_set = True
-                          if isinstance(parsed.get("flow_steps"), list) and parsed["flow_steps"]:
-                              pipeline_steps = parsed["flow_steps"]
                           batch_matched = 0
                           for item in parsed.get("items") or []:
                               if isinstance(item, dict) and isinstance(item.get("index"), int):
                                   ai_enriched[item["index"]] = item
                                   batch_matched += 1
-                          batches_succeeded += 1
                           print(f"Batch {start}..{start + len(batch) - 1}: enriched {batch_matched} finding(s) via {model}.")
                   except urllib.error.HTTPError as exc:
                       err_body = exc.read().decode("utf-8", errors="replace")[:400]
                       print(f"HTTP error {exc.code} on batch starting at {start}: {err_body}")
-                      ai_status_detail = f"API HTTP {exc.code} on batch {start}..{start + len(batch) - 1} using model '{model}'."
                   except Exception as exc:
                       print(f"AI enrichment error on batch starting at {start}: {type(exc).__name__}: {exc}")
-                      ai_status_detail = f"Enrichment error ({type(exc).__name__}) on batch {start}..{start + len(batch) - 1} using model '{model}'."
 
-              if batches_succeeded == batches_attempted and batches_attempted > 0:
-                  ai_status_mode = "success"
-                  ai_status_detail = f"Synthesized {len(ai_enriched)} finding(s) across {batches_succeeded}/{batches_attempted} batch(es) via {model}."
-              elif batches_succeeded > 0:
-                  ai_status_mode = "partial"
-                  ai_status_detail = f"Enriched {len(ai_enriched)} finding(s) across {batches_succeeded}/{batches_attempted} batch(es) via {model}; remaining items used fallback rules."
-              else:
-                  ai_status_mode = "fallback"
-                  if ai_status_detail.startswith("LLM_API_KEY not configured"):
-                      ai_status_detail = f"All {batches_attempted} AI batch(es) failed for model '{model}'; used deterministic SARIF/rule fallbacks."
-
-          elif not compact_findings and api_key:
-              ai_status_mode = "success"
-              ai_status_detail = f"No SARIF findings to enrich; model '{model}' check skipped cleanly."
-
-          status_styles = {
-              "success": ("#ecfdf5", "#10b981", "#065f46", "AI SYNTHESIS ACTIVE"),
-              "partial": ("#fffbeb", "#f59e0b", "#78350f", "PARTIAL AI SYNTHESIS"),
-              "fallback": ("#fef2f2", "#ef4444", "#7f1d1d", "DETERMINISTIC FALLBACK"),
-          }
-          st_bg, st_border, st_fg, st_badge = status_styles[ai_status_mode]
-          status_banner_html = (
-              f'<div class="status-banner" style="background:{st_bg};border-color:{st_border};color:{st_fg};">'
-              f'<span class="status-badge" style="background:{st_border};color:#ffffff;">{html.escape(st_badge)}</span>'
-              f'<span>{html.escape(ai_status_detail)}</span>'
-              f'</div>'
-          )
-
-          truncation_banner_html = ""
-          if truncated_count > 0:
-              truncation_banner_html = (
-                  f'<div class="trunc-banner">'
-                  f'Showing all {len(compact_findings)} finding(s): the first {max_ai_items} received AI synthesis, '
-                  f'and {truncated_count} additional finding(s) use deterministic SARIF severity and rule-based remediation.'
-                  f'</div>'
+          if source_outputs:
+              artifact_badges = "".join(
+                  f'<span class="art-pill">{html.escape(s["artifact"])} '
+                  f'<small>({html.escape(s["file"])}, {s["runs"]} run(s))</small></span>'
+                  for s in source_outputs
               )
+          else:
+              artifact_badges = '<span class="art-empty">No SARIF artifacts found.</span>'
 
           cards = []
           sev_counter = Counter()
@@ -520,10 +490,6 @@ jobs:
               what_it_is = str(ai_item.get("what_it_is") or f["message"])
               how_to_fix = str(ai_item.get("how_to_fix") or rule_specific_fix(f["rule_id"], f["message"]))
 
-              raw_flow = ai_item.get("flow_steps")
-              item_flow = raw_flow if isinstance(raw_flow, list) and raw_flow else f["flow"]
-              diag_html = build_flow_svg(item_flow or [])
-
               colors = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c", "MEDIUM": "#b45309", "LOW": "#1d4ed8"}
               badge_bg = colors.get(sev, "#334155")
 
@@ -539,7 +505,6 @@ jobs:
                   f'<h2>{html.escape(title)}</h2>'
                   f'<p><strong>What the issue is:</strong> {html.escape(what_it_is)}</p>'
                   f'<div class="fix"><strong>How to fix it:</strong><pre class="fix-text">{html.escape(how_to_fix)}</pre></div>'
-                  f'{diag_html}'
                   f'</section>'
               )
 
@@ -557,13 +522,18 @@ jobs:
             <title>AI SAST Security Report</title>
             <style>
               body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #eef2f6; color: #0f172a; }
-              .hero { background: #0f172a; color: #fff; padding: 28px 32px; border-bottom: 5px solid #2563eb; }
-              .hero h1 { margin: 0 0 8px; font-size: 1.85rem; }
-              .hero p { margin: 0; max-width: 920px; color: #e2e8f0; font-size: 1.02rem; }
+              .hero { background: #0f172a; color: #fff; padding: 24px 32px; border-bottom: 5px solid #2563eb; }
+              .hero h1 { margin: 0; font-size: 1.8rem; }
               .wrap { max-width: 1220px; margin: 24px auto; padding: 0 20px 56px; }
-              .status-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border: 2px solid; border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; font-weight: 600; }
-              .status-badge { font-size: 0.75rem; font-weight: 800; padding: 4px 10px; border-radius: 6px; letter-spacing: 0.04em; }
-              .trunc-banner { background: #eff6ff; border: 2px solid #3b82f6; color: #1e3a8a; border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 0.94rem; font-weight: 600; }
+              .exec-box { background: #ffffff; border: 2px solid #2563eb; border-left: 8px solid #2563eb; border-radius: 12px; padding: 22px 24px; margin-bottom: 18px; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06); }
+              .exec-label { font-size: 0.8rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #1d4ed8; margin-bottom: 8px; }
+              .exec-text { margin: 0; font-size: 1.12rem; line-height: 1.6; color: #0f172a; font-weight: 500; }
+              .art-box { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 14px 18px; margin-bottom: 20px; }
+              .art-title { font-size: 0.82rem; font-weight: 800; text-transform: uppercase; color: #334155; margin-bottom: 10px; }
+              .art-list { display: flex; flex-wrap: wrap; gap: 8px; }
+              .art-pill { background: #f1f5f9; border: 1px solid #cbd5e1; color: #0f172a; font-weight: 700; font-size: 0.85rem; padding: 5px 10px; border-radius: 8px; }
+              .art-pill small { font-weight: 500; color: #475569; }
+              .art-empty { color: #64748b; font-size: 0.9rem; }
               .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
               .stat { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 16px; }
               .stat .n { font-size: 2.1rem; font-weight: 800; }
@@ -590,12 +560,19 @@ jobs:
           </head>
           <body>
             <div class="hero">
-              <h1>AI-Generated SAST Security Report</h1>
-              <p>__EXEC_SUMMARY__</p>
+              <h1>SAST Security Report</h1>
             </div>
             <div class="wrap">
-              __STATUS_BANNER__
-              __TRUNCATION_BANNER__
+              <div class="exec-box">
+                <div class="exec-label">Executive Summary</div>
+                <p class="exec-text">__EXEC_SUMMARY__</p>
+              </div>
+
+              <div class="art-box">
+                <div class="art-title">Artifacts Included in Report</div>
+                <div class="art-list">__ARTIFACTS_HTML__</div>
+              </div>
+
               <div class="stats">
                 <div class="stat"><div class="t">Total Issues</div><div class="n">__TOTAL_COUNT__</div></div>
                 <div class="stat"><div class="t">Critical</div><div class="n" style="color:#b91c1c;">__CRIT_COUNT__</div></div>
@@ -668,8 +645,7 @@ jobs:
           report_html = (
               template
               .replace("__EXEC_SUMMARY__", html.escape(executive_summary))
-              .replace("__STATUS_BANNER__", status_banner_html)
-              .replace("__TRUNCATION_BANNER__", truncation_banner_html)
+              .replace("__ARTIFACTS_HTML__", artifact_badges)
               .replace("__TOTAL_COUNT__", str(len(compact_findings)))
               .replace("__CRIT_COUNT__", str(sev_counter.get("CRITICAL", 0)))
               .replace("__HIGH_COUNT__", str(sev_counter.get("HIGH", 0)))
