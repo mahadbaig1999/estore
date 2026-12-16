@@ -1,4 +1,4 @@
-name: "Combined SAST (Single Merged File)"
+name: "Combined SAST (Direct Multi-Output AI Report)"
 
 on:
   workflow_dispatch: {}
@@ -10,7 +10,7 @@ on:
     branches:
       - main
   schedule:
-    - cron: "34 2 * * *"
+    - cron: "34 2 * * 1"
 
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
 
       - name: Upload Semgrep SARIF artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sarif-semgrep
           path: semgrep.sarif
@@ -80,57 +80,77 @@ jobs:
 
       - name: Upload CodeQL SARIF artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sarif-codeql-${{ matrix.language }}
           path: ./codeql-sarif-${{ matrix.language }}/*.sarif
           if-no-files-found: ignore
 
-  merge-sarif:
-    name: Merge SARIF into One File
-    needs: [semgrep, codeql-analyze]
-    if: always()
+  trivy:
+    name: Trivy Container Scan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Build an image from Dockerfile
+        run: docker build -t docker.io/my-organization/my-app:${{ github.sha }} .
+
+      - name: Run Trivy vulnerability scanner (SARIF)
+        id: trivy_scan
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: 'docker.io/my-organization/my-app:${{ github.sha }}'
+          format: 'sarif'
+          output: 'trivy.sarif'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sarif-trivy
+          path: trivy.sarif
+          if-no-files-found: ignore
+
+      - name: Enforce Trivy exit code if findings exceeded threshold
+        if: steps.trivy_scan.outcome == 'failure'
+        run: exit 1
+
+  snyk:
+    name: Snyk Python Scan
     runs-on: ubuntu-latest
     steps:
-      - name: Download all SARIF artifacts
-        uses: actions/download-artifact@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run Snyk to check for vulnerabilities (SARIF)
+        id: snyk_scan
+        continue-on-error: true
+        uses: snyk/actions/python@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         with:
-          path: ./sarif-inputs
-          merge-multiple: false
+          args: --sarif-file-output=snyk.sarif
 
-      - name: Combine SARIF files into combined-sast.sarif
-        shell: python3 {0}
-        run: |
-          import glob
-          import json
-
-          sarif_files = sorted(glob.glob("./sarif-inputs/**/*.sarif", recursive=True))
-          merged = {
-              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-              "version": "2.1.0",
-              "runs": [],
-          }
-
-          for path in sarif_files:
-              with open(path, "r", encoding="utf-8") as f:
-                  data = json.load(f)
-              merged["runs"].extend(data.get("runs", []))
-
-          with open("combined-sast.sarif", "w", encoding="utf-8") as f:
-              json.dump(merged, f, indent=2)
-
-          print(f"Merged {len(sarif_files)} SARIF file(s) with {len(merged['runs'])} total run(s).")
-
-      - name: Upload single combined SARIF file
-        uses: actions/upload-artifact@v4
+      - name: Upload Snyk SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: combined-sast-report
-          path: combined-sast.sarif
-          
-  #Report generator
+          name: sarif-snyk
+          path: snyk.sarif
+          if-no-files-found: ignore
+
+      - name: Enforce Snyk exit code if vulnerabilities found
+        if: steps.snyk_scan.outcome == 'failure'
+        run: exit 1
+
   ai-html-report:
     name: AI SAST HTML Report Agent
-    needs: [merge-sarif]
+    needs: [semgrep, codeql-analyze, trivy, snyk]
     if: always()
     runs-on: ubuntu-latest
     env:
@@ -138,15 +158,16 @@ jobs:
       LLM_MODEL: gemini-4-hydrogen
       LLM_ENDPOINT: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
     steps:
-      - name: Download combined SARIF artifact
+      - name: Download all individual SARIF artifacts
         uses: actions/download-artifact@v7
         with:
-          name: combined-sast-report
-          path: ./sast-report-in
+          pattern: sarif-*
+          path: ./sarif-inputs
 
-      - name: Generate AI-powered HTML report
+      - name: Generate AI-powered HTML report from individual SARIF outputs
         shell: python3 {0}
         run: |
+          import glob
           import html
           import json
           import os
@@ -156,8 +177,8 @@ jobs:
           from collections import Counter
           from pathlib import Path
 
-          sarif_path = Path("./sast-report-in/combined-sast.sarif")
-          sarif_data = json.loads(sarif_path.read_text(encoding="utf-8")) if sarif_path.exists() else {"runs": []}
+          sarif_files = sorted(glob.glob("./sarif-inputs/**/*.sarif", recursive=True))
+          print(f"Found {len(sarif_files)} individual SARIF file(s): {sarif_files}")
 
           def sarif_severity(level: str, sec_sev, rule_id: str, msg: str) -> str:
               if sec_sev is not None:
@@ -201,11 +222,26 @@ jobs:
                   return "Use safe data parsers (such as yaml.safe_load or JSON schema validation) instead of unsafe deserializers on untrusted input."
               return f"Review rule '{rule_id}' for {msg[:140]}: validate/sanitize untrusted inputs and use safe framework APIs."
 
-          def strip_code_fences(raw: str) -> str:
+          def parse_json_hardened(raw: str) -> dict:
               cleaned = raw.strip()
               cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-              cleaned = re.sub(r"\s*```$", "", cleaned)
-              return cleaned.strip()
+              cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+              try:
+                  data = json.loads(cleaned)
+                  if isinstance(data, dict):
+                      return data
+              except json.JSONDecodeError:
+                  pass
+
+              start_idx = cleaned.find("{")
+              end_idx = cleaned.rfind("}")
+              if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+                  candidate = cleaned[start_idx : end_idx + 1]
+                  data = json.loads(candidate)
+                  if isinstance(data, dict):
+                      return data
+
+              raise ValueError("Model response did not contain a valid JSON object")
 
           def build_bar_svg(counts: Counter) -> str:
               levels = [
@@ -238,21 +274,21 @@ jobs:
               for idx, (name, val) in enumerate(items):
                   color = palette[idx % len(palette)]
                   bar_w = int((val / max_val) * 210)
-                  short_name = name if len(name) <= 22 else name[:19] + "..."
+                  short_name = name if len(name) <= 24 else name[:21] + "..."
                   rows.append(
                       f'<text x="8" y="{y + 18}" font-size="12" font-weight="700" fill="#0f172a">{html.escape(short_name)}</text>'
-                      f'<rect x="175" y="{y + 4}" width="210" height="20" rx="5" fill="#e2e8f0" />'
-                      f'<rect x="175" y="{y + 4}" width="{bar_w}" height="20" rx="5" fill="{color}" />'
-                      f'<text x="394" y="{y + 19}" font-size="13" font-weight="800" fill="#0f172a">{val}</text>'
+                      f'<rect x="185" y="{y + 4}" width="210" height="20" rx="5" fill="#e2e8f0" />'
+                      f'<rect x="185" y="{y + 4}" width="{bar_w}" height="20" rx="5" fill="{color}" />'
+                      f'<text x="404" y="{y + 19}" font-size="13" font-weight="800" fill="#0f172a">{val}</text>'
                   )
                   y += 38
-              return f'<svg viewBox="0 0 430 {max(y + 6, 80)}" width="100%" role="img" aria-label="Issues by Scanner">{"".join(rows)}</svg>'
+              return f'<svg viewBox="0 0 440 {max(y + 6, 80)}" width="100%" role="img" aria-label="Issues by Output Source">{"".join(rows)}</svg>'
 
           def build_flow_svg(nodes: list) -> str:
               clean_nodes = [str(n).strip() for n in nodes if str(n).strip()][:6]
               if not clean_nodes:
                   return ""
-              box_w = 175
+              box_w = 180
               gap = 42
               step_x = box_w + gap
               width = len(clean_nodes) * step_x - gap + 24
@@ -263,7 +299,7 @@ jobs:
               ]
               for i, label in enumerate(clean_nodes):
                   x = 12 + i * step_x
-                  short_lbl = label if len(label) <= 22 else label[:19] + "..."
+                  short_lbl = label if len(label) <= 24 else label[:21] + "..."
                   parts.append(
                       f'<rect x="{x}" y="18" width="{box_w}" height="40" rx="8" fill="#f8fafc" stroke="#1e293b" stroke-width="1.8" />'
                       f'<text x="{x + box_w // 2}" y="43" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">{html.escape(short_lbl)}</text>'
@@ -282,67 +318,96 @@ jobs:
               )
 
           compact_findings = []
-          for run in sarif_data.get("runs", []):
-              driver = ((run.get("tool") or {}).get("driver") or {})
-              tool_name = driver.get("name", "SAST")
-              auto_id = ((run.get("automationDetails") or {}).get("id") or "")
-              scanner = f"{tool_name} ({auto_id})" if auto_id else tool_name
-              rules = {r["id"]: r for r in (driver.get("rules") or []) if isinstance(r, dict) and r.get("id")}
+          source_outputs = []
 
-              for res in run.get("results") or []:
-                  rule_id = res.get("ruleId") or "unknown"
-                  rule = rules.get(rule_id, {})
-                  loc = (((res.get("locations") or [{}])[0].get("physicalLocation")) or {})
-                  file_uri = ((loc.get("artifactLocation") or {}).get("uri") or "unknown")
-                  line = ((loc.get("region") or {}).get("startLine") or 1)
-                  msg = ((res.get("message") or {}).get("text") or ((rule.get("shortDescription") or {}).get("text")) or rule_id)
-                  props = {**(rule.get("properties") or {}), **(res.get("properties") or {})}
+          for fpath in sarif_files:
+              p = Path(fpath)
+              artifact_folder = p.parent.name
+              try:
+                  sarif_data = json.loads(p.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  print(f"Skipping unreadable SARIF {fpath}: {exc}")
+                  continue
 
-                  flow = []
-                  for cf in (res.get("codeFlows") or [])[:1]:
-                      for tf in (cf.get("threadFlows") or [])[:1]:
-                          for step in (tf.get("locations") or [])[:6]:
-                              pl = ((step.get("location") or {}).get("physicalLocation") or {})
-                              u = ((pl.get("artifactLocation") or {}).get("uri") or "")
-                              ln = ((pl.get("region") or {}).get("startLine") or "")
-                              if u:
-                                  flow.append(f"{u}:{ln}" if ln else u)
+              run_count = len(sarif_data.get("runs") or [])
+              source_outputs.append({"artifact": artifact_folder, "file": p.name, "runs": run_count})
 
-                  compact_findings.append({
-                      "scanner": scanner,
-                      "rule_id": rule_id,
-                      "file": file_uri,
-                      "line": line,
-                      "level": res.get("level") or props.get("problem.severity") or "warning",
-                      "security_severity": props.get("security-severity"),
-                      "message": msg[:500],
-                      "flow": flow,
-                  })
+              for run in sarif_data.get("runs", []):
+                  driver = ((run.get("tool") or {}).get("driver") or {})
+                  tool_name = driver.get("name", "SAST")
+                  auto_id = ((run.get("automationDetails") or {}).get("id") or "")
+                  scanner_label = f"{tool_name} ({artifact_folder})" if artifact_folder else (f"{tool_name} ({auto_id})" if auto_id else tool_name)
+                  rules = {r["id"]: r for r in (driver.get("rules") or []) if isinstance(r, dict) and r.get("id")}
+
+                  for res in run.get("results") or []:
+                      rule_id = res.get("ruleId") or "unknown"
+                      rule = rules.get(rule_id, {})
+                      loc = (((res.get("locations") or [{}])[0].get("physicalLocation")) or {})
+                      file_uri = ((loc.get("artifactLocation") or {}).get("uri") or "unknown")
+                      line = ((loc.get("region") or {}).get("startLine") or 1)
+                      msg = ((res.get("message") or {}).get("text") or ((rule.get("shortDescription") or {}).get("text")) or rule_id)
+                      props = {**(rule.get("properties") or {}), **(res.get("properties") or {})}
+
+                      flow = []
+                      for cf in (res.get("codeFlows") or [])[:1]:
+                          for tf in (cf.get("threadFlows") or [])[:1]:
+                              for step in (tf.get("locations") or [])[:6]:
+                                  pl = ((step.get("location") or {}).get("physicalLocation") or {})
+                                  u = ((pl.get("artifactLocation") or {}).get("uri") or "")
+                                  ln = ((pl.get("region") or {}).get("startLine") or "")
+                                  if u:
+                                      flow.append(f"{u}:{ln}" if ln else u)
+
+                      compact_findings.append({
+                          "source_artifact": artifact_folder,
+                          "scanner": scanner_label,
+                          "rule_id": rule_id,
+                          "file": file_uri,
+                          "line": line,
+                          "level": res.get("level") or props.get("problem.severity") or "warning",
+                          "security_severity": props.get("security-severity"),
+                          "message": msg[:500],
+                          "flow": flow,
+                      })
 
           api_key = os.environ.get("LLM_API_KEY", "").strip()
           model = os.environ.get("LLM_MODEL", "gemini-4-hydrogen").strip()
           endpoint = os.environ.get("LLM_ENDPOINT", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions").strip()
 
           ai_enriched = {}
-          executive_summary = "Static analysis results merged from Semgrep and GitHub CodeQL."
-          pipeline_steps = ["Source Code", "Semgrep + CodeQL", "combined-sast.sarif", "AI Report Agent", "sast-report.html"]
+          executive_summary = (
+              f"Unified security report synthesized from {len(source_outputs)} "
+              f"individual scanner output(s) across {len(compact_findings)} finding(s)."
+          )
+          pipeline_steps = [s["artifact"] for s in source_outputs] + ["AI Report Agent", "sast-report.html"]
+
+          ai_status_mode = "fallback"
+          ai_status_detail = "LLM_API_KEY not configured; used deterministic SARIF severity and rule-specific remediation rules."
+          batches_attempted = 0
+          batches_succeeded = 0
+          summary_set = False
+
+          max_ai_items = 60
+          truncated_count = max(0, len(compact_findings) - max_ai_items)
 
           if not api_key:
               print("WARNING: LLM_API_KEY is empty; using SARIF-based severities and rule-specific fixes.")
           elif compact_findings:
               batch_size = 15
-              max_items = min(len(compact_findings), 60)
+              max_items = min(len(compact_findings), max_ai_items)
               for start in range(0, max_items, batch_size):
+                  batches_attempted += 1
                   batch = [
                       {"index": i, **compact_findings[i]}
                       for i in range(start, min(start + batch_size, max_items))
                   ]
                   prompt = (
-                      "You are an application security engineer creating a clear, high-visibility SAST report.\n"
+                      "You are an application security engineer synthesizing multiple separate SAST, container, and dependency "
+                      "scanner outputs (Semgrep, CodeQL, Trivy, Snyk) into one unified, high-visibility HTML report.\n"
                       "Return ONLY valid JSON (no markdown fences) with this exact schema:\n"
                       "{\n"
-                      '  "executive_summary": "2-3 sentences summarizing overall risk and top priorities",\n'
-                      '  "flow_steps": ["Step 1", "Step 2", "Step 3", "Step 4"],\n'
+                      '  "executive_summary": "2-3 sentences summarizing cross-scanner findings and top priorities",\n'
+                      '  "flow_steps": ["Input 1", "Input 2", "AI Synthesis", "sast-report.html"],\n'
                       '  "items": [\n'
                       "    {\n"
                       '      "index": 0,\n'
@@ -354,6 +419,7 @@ jobs:
                       "    }\n"
                       "  ]\n"
                       "}\n\n"
+                      f"Scanner outputs metadata: {json.dumps(source_outputs)}\n"
                       f"Findings batch JSON:\n{json.dumps(batch)}"
                   )
 
@@ -378,25 +444,64 @@ jobs:
                   try:
                       with urllib.request.urlopen(req, timeout=90) as resp:
                           body = json.loads(resp.read().decode("utf-8"))
-                          content = body["choices"][0]["message"]["content"]
-                          parsed = json.loads(strip_code_fences(content))
-                          if start == 0 and parsed.get("executive_summary"):
-                              executive_summary = parsed["executive_summary"]
-                          if start == 0 and isinstance(parsed.get("flow_steps"), list) and parsed["flow_steps"]:
+                          content = ((((body.get("choices") or [{}])[0]).get("message") or {}).get("content")) or ""
+                          parsed = parse_json_hardened(content)
+                          if not summary_set and isinstance(parsed.get("executive_summary"), str) and parsed["executive_summary"].strip():
+                              executive_summary = parsed["executive_summary"].strip()
+                              summary_set = True
+                          if isinstance(parsed.get("flow_steps"), list) and parsed["flow_steps"]:
                               pipeline_steps = parsed["flow_steps"]
                           batch_matched = 0
                           for item in parsed.get("items") or []:
                               if isinstance(item, dict) and isinstance(item.get("index"), int):
                                   ai_enriched[item["index"]] = item
                                   batch_matched += 1
+                          batches_succeeded += 1
                           print(f"Batch {start}..{start + len(batch) - 1}: enriched {batch_matched} finding(s) via {model}.")
                   except urllib.error.HTTPError as exc:
                       err_body = exc.read().decode("utf-8", errors="replace")[:400]
                       print(f"HTTP error {exc.code} on batch starting at {start}: {err_body}")
+                      ai_status_detail = f"API HTTP {exc.code} on batch {start}..{start + len(batch) - 1} using model '{model}'."
                   except Exception as exc:
                       print(f"AI enrichment error on batch starting at {start}: {type(exc).__name__}: {exc}")
+                      ai_status_detail = f"Enrichment error ({type(exc).__name__}) on batch {start}..{start + len(batch) - 1} using model '{model}'."
 
-          print(f"Total AI-enriched findings: {len(ai_enriched)} / {len(compact_findings)}")
+              if batches_succeeded == batches_attempted and batches_attempted > 0:
+                  ai_status_mode = "success"
+                  ai_status_detail = f"Synthesized {len(ai_enriched)} finding(s) across {batches_succeeded}/{batches_attempted} batch(es) via {model}."
+              elif batches_succeeded > 0:
+                  ai_status_mode = "partial"
+                  ai_status_detail = f"Enriched {len(ai_enriched)} finding(s) across {batches_succeeded}/{batches_attempted} batch(es) via {model}; remaining items used fallback rules."
+              else:
+                  ai_status_mode = "fallback"
+                  if ai_status_detail.startswith("LLM_API_KEY not configured"):
+                      ai_status_detail = f"All {batches_attempted} AI batch(es) failed for model '{model}'; used deterministic SARIF/rule fallbacks."
+
+          elif not compact_findings and api_key:
+              ai_status_mode = "success"
+              ai_status_detail = f"No SARIF findings to enrich; model '{model}' check skipped cleanly."
+
+          status_styles = {
+              "success": ("#ecfdf5", "#10b981", "#065f46", "AI SYNTHESIS ACTIVE"),
+              "partial": ("#fffbeb", "#f59e0b", "#78350f", "PARTIAL AI SYNTHESIS"),
+              "fallback": ("#fef2f2", "#ef4444", "#7f1d1d", "DETERMINISTIC FALLBACK"),
+          }
+          st_bg, st_border, st_fg, st_badge = status_styles[ai_status_mode]
+          status_banner_html = (
+              f'<div class="status-banner" style="background:{st_bg};border-color:{st_border};color:{st_fg};">'
+              f'<span class="status-badge" style="background:{st_border};color:#ffffff;">{html.escape(st_badge)}</span>'
+              f'<span>{html.escape(ai_status_detail)}</span>'
+              f'</div>'
+          )
+
+          truncation_banner_html = ""
+          if truncated_count > 0:
+              truncation_banner_html = (
+                  f'<div class="trunc-banner">'
+                  f'Showing all {len(compact_findings)} finding(s): the first {max_ai_items} received AI synthesis, '
+                  f'and {truncated_count} additional finding(s) use deterministic SARIF severity and rule-based remediation.'
+                  f'</div>'
+              )
 
           cards = []
           sev_counter = Counter()
@@ -405,17 +510,18 @@ jobs:
           for idx, f in enumerate(compact_findings):
               ai_item = ai_enriched.get(idx, {})
               fallback_sev = sarif_severity(f["level"], f["security_severity"], f["rule_id"], f["message"])
-              sev = (ai_item.get("severity") or fallback_sev).upper()
+              sev = (str(ai_item.get("severity") or fallback_sev)).upper()
               if sev not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
                   sev = fallback_sev
               sev_counter[sev] += 1
               scanner_counter[f["scanner"]] += 1
 
-              title = ai_item.get("title") or f["rule_id"]
-              what_it_is = ai_item.get("what_it_is") or f["message"]
-              how_to_fix = ai_item.get("how_to_fix") or rule_specific_fix(f["rule_id"], f["message"])
+              title = str(ai_item.get("title") or f["rule_id"])
+              what_it_is = str(ai_item.get("what_it_is") or f["message"])
+              how_to_fix = str(ai_item.get("how_to_fix") or rule_specific_fix(f["rule_id"], f["message"]))
 
-              item_flow = ai_item.get("flow_steps") if isinstance(ai_item.get("flow_steps"), list) and ai_item.get("flow_steps") else f["flow"]
+              raw_flow = ai_item.get("flow_steps")
+              item_flow = raw_flow if isinstance(raw_flow, list) and raw_flow else f["flow"]
               diag_html = build_flow_svg(item_flow or [])
 
               colors = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c", "MEDIUM": "#b45309", "LOW": "#1d4ed8"}
@@ -441,7 +547,7 @@ jobs:
           scanner_svg = build_scanner_svg(scanner_counter)
           overview_svg = build_flow_svg(pipeline_steps)
           sc_options = "".join(f'<option value="{html.escape(k)}">{html.escape(k)}</option>' for k in scanner_counter.keys())
-          cards_html = "\n".join(cards) if cards else '<div class="ok-box">No vulnerabilities found in combined-sast.sarif.</div>'
+          cards_html = "\n".join(cards) if cards else '<div class="ok-box">No vulnerabilities found across the individual scanner outputs.</div>'
 
           template = """<!DOCTYPE html>
           <html lang="en">
@@ -455,6 +561,9 @@ jobs:
               .hero h1 { margin: 0 0 8px; font-size: 1.85rem; }
               .hero p { margin: 0; max-width: 920px; color: #e2e8f0; font-size: 1.02rem; }
               .wrap { max-width: 1220px; margin: 24px auto; padding: 0 20px 56px; }
+              .status-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border: 2px solid; border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; font-weight: 600; }
+              .status-badge { font-size: 0.75rem; font-weight: 800; padding: 4px 10px; border-radius: 6px; letter-spacing: 0.04em; }
+              .trunc-banner { background: #eff6ff; border: 2px solid #3b82f6; color: #1e3a8a; border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 0.94rem; font-weight: 600; }
               .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
               .stat { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 16px; }
               .stat .n { font-size: 2.1rem; font-weight: 800; }
@@ -485,6 +594,8 @@ jobs:
               <p>__EXEC_SUMMARY__</p>
             </div>
             <div class="wrap">
+              __STATUS_BANNER__
+              __TRUNCATION_BANNER__
               <div class="stats">
                 <div class="stat"><div class="t">Total Issues</div><div class="n">__TOTAL_COUNT__</div></div>
                 <div class="stat"><div class="t">Critical</div><div class="n" style="color:#b91c1c;">__CRIT_COUNT__</div></div>
@@ -499,13 +610,13 @@ jobs:
                   __SEV_SVG__
                 </div>
                 <div class="box">
-                  <h3>Issues by Scanner</h3>
+                  <h3>Issues by Scanner Output</h3>
                   __SCANNER_SVG__
                 </div>
               </div>
 
               <div class="box">
-                <h3>Scan &amp; Remediation Overview Diagram</h3>
+                <h3>Multi-Output AI Synthesis Diagram</h3>
                 __OVERVIEW_SVG__
               </div>
 
@@ -518,10 +629,10 @@ jobs:
                   <option value="LOW">Low</option>
                 </select>
                 <select id="fScan">
-                  <option value="ALL">All Scanners</option>
+                  <option value="ALL">All Scanner Outputs</option>
                   __SCANNER_OPTIONS__
                 </select>
-                <input id="fSearch" type="search" placeholder="Filter by rule, file, or explanation..." />
+                <input id="fSearch" type="search" placeholder="Filter by rule, file, scanner output, or explanation..." />
               </div>
 
               <div id="cards">__CARDS_HTML__</div>
@@ -557,6 +668,8 @@ jobs:
           report_html = (
               template
               .replace("__EXEC_SUMMARY__", html.escape(executive_summary))
+              .replace("__STATUS_BANNER__", status_banner_html)
+              .replace("__TRUNCATION_BANNER__", truncation_banner_html)
               .replace("__TOTAL_COUNT__", str(len(compact_findings)))
               .replace("__CRIT_COUNT__", str(sev_counter.get("CRITICAL", 0)))
               .replace("__HIGH_COUNT__", str(sev_counter.get("HIGH", 0)))
@@ -570,7 +683,7 @@ jobs:
           )
 
           Path("sast-report.html").write_text(report_html, encoding="utf-8")
-          print("Successfully wrote sast-report.html")
+          print("Successfully generated sast-report.html from individual SARIF outputs")
 
       - name: Upload AI HTML Report
         uses: actions/upload-artifact@v7
