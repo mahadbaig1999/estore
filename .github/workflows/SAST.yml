@@ -130,7 +130,7 @@ jobs:
       - name: Run Snyk to check for vulnerabilities (SARIF)
         id: snyk_scan
         continue-on-error: true
-        uses: snyk/actions/python-3.12@master
+        uses: snyk/actions/python-3.9@master
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         with:
