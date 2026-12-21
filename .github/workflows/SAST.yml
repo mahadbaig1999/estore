@@ -9,8 +9,8 @@ on:
   pull_request:
     branches:
       - main
-  schedule:
-    - cron: "34 2 * * 1"
+ # schedule:
+  #  - cron: "34 2 * * 1"
 
 permissions:
   contents: read
